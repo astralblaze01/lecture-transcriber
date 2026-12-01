@@ -15,13 +15,15 @@ def main():
                         help="Install Intel OpenVINO (the model converter goes in a separate .venv-export)")
     parser.add_argument("--export-qwen", action="store_true",
                         help="Export the Qwen3-ASR 1.7B INT8 model for OpenVINO")
+    parser.add_argument("--export-qwen-fast", action="store_true",
+                        help="Export the smaller, faster Qwen3-ASR 0.6B INT8 model for OpenVINO (engine qwen-fast)")
     parser.add_argument("--nvidia-gpu", action="store_true", help="Install CUDA libraries for NVIDIA GPUs")
     parser.add_argument("--skip-models", action="store_true",
                         help="Do not download/convert the Korean model now (it is prepared on first use)")
     parser.add_argument("--register-claude", action="store_true", help="Register Claude Desktop on Windows or macOS")
     args = parser.parse_args()
-    if args.export_qwen and not args.intel_gpu:
-        parser.error("--export-qwen requires --intel-gpu.")
+    if (args.export_qwen or args.export_qwen_fast) and not args.intel_gpu:
+        parser.error("--export-qwen and --export-qwen-fast require --intel-gpu.")
     if sys.version_info < (3, 10):
         parser.error("Python 3.10 or newer is required.")
     system = platform.system()
@@ -71,6 +73,8 @@ def main():
             run("-c", "import transcribe as t; print('CUDA GPU:', t.cuda_available())")
     if args.export_qwen:
         run("-c", "import transcribe as t; print(t.ensure_qwen_ov_model())")
+    if args.export_qwen_fast:
+        run("-c", "import transcribe as t; print(t.ensure_qwen_ov_model('qwen-fast'))")
     if args.register_claude:
         run(str(ROOT / "register_claude.py"))
 

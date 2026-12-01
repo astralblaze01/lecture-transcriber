@@ -8,9 +8,9 @@
 
 ## 모델 직접 선택
 
-공통 실행 옵션 `--choose-model`을 사용하면 한국어 특화 BatiSay Turbo, Qwen3-ASR 1.7B, Cohere Transcribe 중 하나를 번호로 고를 수 있습니다. 메뉴의 기본 언어는 한국어입니다. 결과는 엔진마다 `녹음.ko.txt`, `녹음.qwen.txt`처럼 따로 저장됩니다.
+공통 실행 옵션 `--choose-model`을 사용하면 한국어 특화 BatiSay Turbo, Qwen3-ASR 1.7B, Qwen3-ASR 0.6B, Cohere Transcribe 중 하나를 번호로 고를 수 있습니다. 메뉴의 기본 언어는 한국어입니다. 결과는 엔진마다 `녹음.ko.txt`, `녹음.qwen.txt`, `녹음.qwen-fast.txt`처럼 따로 저장됩니다.
 
-Claude에서는 “Qwen으로 변환해줘”처럼 모델 이름을 지정하세요. 일반 녹음과 삼성 노트 모두에서 선택할 수 있습니다. Qwen은 `engine="qwen"`으로 전달됩니다.
+Claude에서는 “Qwen으로 변환해줘”, “빠르게 변환해줘”처럼 지정하세요. 일반 녹음과 삼성 노트 모두에서 선택할 수 있습니다. Qwen은 `engine="qwen"`, 0.6B는 `engine="qwen-fast"`로 전달됩니다.
 
 ## 기능
 
@@ -20,6 +20,7 @@ Claude에서는 “Qwen으로 변환해줘”처럼 모델 이름을 지정하�
 - **삼성노트(.sdocx) 처리**: 압축을 풀고 파일 시그니처로 녹음·PDF를 골라냄
 - **책 만들기**: 슬라이드 순서를 뼈대로 강의 설명을 풀어 쓴 문서를 `.html`(인쇄용 스타일)과 `.md`로 저장. 강조한 내용은 형광펜, 시험 포인트는 박스로 표시
 - **GPU 가속** · Apple Silicon Mac은 MLX, NVIDIA는 CUDA, 인텔 GPU는 OpenVINO로 자동 실행합니다. 없으면 CPU.
+- **슬라이드 용어 힌트** · 강의 PDF에서 영어 전문 용어(Sliding Window, Go-Back-N ARQ, HDLC 등)를 뽑아 음성 인식 모델에 미리 알려 줘요. 한국어 문장 사이에 영어 용어를 섞어 말하는 강의에서 용어가 한글 발음으로 적히는 것을 줄여요. ([속도·정확도 개선](#속도정확도-개선) 참고)
 - **반복 인식 완화** · 같은 단어나 구절이 길게 반복되면(MLX, OpenVINO, faster-whisper 모두) 해당 구간만 다시 변환하고, 복구하지 못한 구간은 `[반복 인식 오류 · 재변환으로 복구하지 못함]`으로 표시합니다.
 
 ## 변환 엔진
@@ -31,6 +32,7 @@ Claude에서는 “Qwen으로 변환해줘”처럼 모델 이름을 지정하�
 | `ko` (기본) | [batiai/batisay-ko-turbo](https://huggingface.co/batiai/batisay-ko-turbo) — Whisper large-v3-turbo를 한국어로 파인튜닝 | faster-whisper (int8) | 빠름 | 한국어 강의·회의 |
 | `cohere` | [CohereLabs/cohere-transcribe-03-2026](https://huggingface.co/CohereLabs/cohere-transcribe-03-2026) — 공개 당시 Open ASR 리더보드 1위 | transformers | 매우 느림, GPU 권장 | GPU가 있고 정확도를 최대로 원할 때 |
 | `qwen` | [Qwen/Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) — 52개 언어·방언, 노래·배경음악 섞인 음성도 인식 | transformers (Apple Silicon은 mlx-audio) | 보통 (1.7B, float32) | 영어 등 다른 언어, 여러 언어가 섞인 녹음, `ko` 결과가 아쉬울 때 |
+| `qwen-fast` | [Qwen/Qwen3-ASR-0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) — `qwen`과 같은 방식의 작은 모델 | `qwen`과 같음 | `qwen`보다 빠름 | 속도가 더 중요할 때. 정확도 차이는 [벤치마크](#벤치마크)로 직접 확인 |
 
 **faster-whisper는 모델이 아니라 실행기**예요. Whisper 계열 모델을 CTranslate2 형식으로 바꿔서 CPU에서도 빠르게 돌려줘요. `ko` 엔진은 한국어 파인튜닝 모델을 `setup.bat`이 최초 1회 이 형식(int8)으로 변환해서 쓰기 때문에, 한국어 녹음에 맞춘 모델을 사용할 수 있어요.
 
@@ -40,7 +42,7 @@ Claude에서는 “Qwen으로 변환해줘”처럼 모델 이름을 지정하�
 |---|---|---|---|
 | Apple Silicon (M1 이상 Mac) | mlx-whisper (fp16, Metal), Qwen3-ASR은 mlx-audio (8bit) | `ko`, `qwen` | `install.py`(또는 `setup.sh`)가 자동으로 mlx-whisper·mlx-audio를 설치하고 한국어 모델을 MLX 형식으로 1회 변환. `qwen`은 [mlx-community](https://huggingface.co/mlx-community) 변환본을 받아 씀 |
 | NVIDIA (GeForce RTX/GTX) | faster-whisper + CUDA (float16), `qwen`·`cohere`는 PyTorch | `ko`, `qwen`, `cohere` | `setup.bat`이 `nvidia-smi`를 찾으면 cuBLAS·cuDNN을 pip로 설치 (CUDA Toolkit 불필요) |
-| 인텔 내장(Iris Xe, Arc 내장) · Arc 외장 | OpenVINO GenAI | `ko` FP16, `qwen` INT8 | `setup.bat`이 인텔 그래픽을 찾으면 OpenVINO를 설치하고 한국어 모델을 OpenVINO 형식으로 1회 변환 (변환기는 별도 가상환경 `.venv-export`에 설치) |
+| 인텔 내장(Iris Xe, Arc 내장) · Arc 외장 | OpenVINO GenAI | `ko` FP16, `qwen`·`qwen-fast` INT8 | `setup.bat`이 인텔 그래픽을 찾으면 OpenVINO를 설치하고 한국어 모델을 OpenVINO 형식으로 1회 변환 (변환기는 별도 가상환경 `.venv-export`에 설치) |
 | AMD Radeon 등 | 지원하지 않음 (CPU로 동작) | — | — |
 
 자동 순서는 Apple Silicon(MLX) → NVIDIA → 인텔 GPU → CPU이고, GPU에서 시작이 안 되면 CPU로 넘어가요. `--cpu`로 CPU를 강제할 수 있어요. MLX·인텔 GPU 경로는 긴 녹음을 조용한 틈에서 약 5분씩 잘라 처리하고 타임스탬프를 이어 붙여요. MLX 경로는 무음 구간을 건너뛰어 무음에서 헛말이 나오지 않게 해요.
@@ -111,6 +113,50 @@ foreach ($recording in $recordings) {
 
 2시간 환산은 모델을 불러둔 상태의 3분 측정값을 40배 한 값입니다. 녹음의 발화 밀도, 잡음, 재시도에 따라 실제 속도가 달라집니다. Cohere 엔진은 별도 모델 접근과 의존성이 필요해 측정하지 않았습니다.
 
+## 속도·정확도 개선
+
+### 슬라이드 용어 힌트
+
+교수님이 한국어 문장 사이에 영어 용어를 섞어 말하면, 음성 인식이 용어를 한글 발음으로 적거나 엉뚱한 단어로 바꾸기 쉬워요. 예제 전사본의 `[00:26:23]` 줄이 그런 경우예요(“스톱 아웃 웨이트”, “베이스업 슬라이딩 윈도우”). 그래서 강의 PDF에서 영어 전문 용어를 뽑아 모델에 미리 알려 줘요.
+
+- **MCP** · `prepare_lecture_note`가 노트의 PDF에서 용어를 자동으로 뽑아 넣고, 뽑은 목록을 `output/<노트>/용어힌트.txt`에 남겨요. 끄려면 `use_slide_terms=false`, 용어를 더하려면 `hints="Hamming distance, CRC-32"`를 쓰세요. `start_transcription`에도 `hints`를 줄 수 있어요.
+- **명령줄** · `--slides 강의.pdf`(PDF에서 뽑기) 또는 `--hints "TCP, Sliding Window"`(직접 입력).
+- **모델별 전달 방식** · Qwen3-ASR은 system 프롬프트(OpenVINO `context`, transformers `prompt`)로, Whisper 계열 `ko` 엔진은 이전 문맥(faster-whisper·OpenVINO `hotwords`, MLX `initial_prompt`)으로 넣어요. Whisper는 이전 문맥이 짧아서 앞쪽 용어 300자까지만 써요. 설치된 버전이 힌트를 받지 않으면 로그를 남기고 힌트 없이 변환해요.
+- 이미 변환한 녹음은 결과를 재사용하니, 힌트를 넣어 다시 하려면 `force=true`(`--force`)를 쓰세요.
+- 책을 쓸 때 Claude에게도 “한글 발음으로 적힌 영어 용어는 슬라이드 표기로 복원”하라고 지시해서, 인식 단계에서 남은 오류를 한 번 더 걸러요.
+
+### `qwen-fast` (Qwen3-ASR 0.6B)
+
+`qwen`과 처리 방식(조각 나누기, 반복 복구, 이어하기, CPU 전환)은 같고 모델만 작아요. Qwen 팀은 0.6B가 정확도 대비 효율이 가장 좋은 모델이라고 소개해요. 노트북 GPU처럼 메모리 대역폭이 병목인 환경에서 이득이 클 것으로 보지만, 실제 배속과 정확도 차이는 아래 벤치마크로 확인하세요.
+
+```powershell
+.\.venv\Scripts\python.exe install.py --intel-gpu --export-qwen-fast --skip-models
+.\.venv\Scripts\python.exe transcribe.py ".\sample.wav" --engine qwen-fast --gpu
+```
+
+Apple Silicon은 `mlx-community/Qwen3-ASR-0.6B-8bit`, CPU·CUDA는 `Qwen/Qwen3-ASR-0.6B-hf`를 처음 쓸 때 내려받아요.
+
+### OpenVINO 컴파일 캐시
+
+인텔 GPU는 모델을 불러올 때 GPU 커널을 컴파일해요. 이제 그 결과를 `models/ov-cache`에 저장해서, Claude 데스크톱을 다시 켜 MCP 서버가 새로 떠도 두 번째부터는 컴파일 없이 바로 불러와요. 캐시를 끄려면 환경 변수 `TRANSCRIBE_NO_OV_CACHE=1`을 설정하세요. 캐시 폴더는 지워도 되고, 다음 실행 때 다시 만들어져요.
+
+### 벤치마크
+
+같은 녹음 구간을 여러 설정으로 변환해서 시간과 결과를 나란히 저장해요. 기본은 9분부터 3분이에요.
+
+```powershell
+.\.venv\Scripts\python.exe bench.py 녹음.m4a --slides 강의.pdf
+.\.venv\Scripts\python.exe bench.py 녹음.m4a --configs "qwen,qwen+hints,qwen-fast+hints" --start 0 --duration 300
+```
+
+- 설정 이름은 `<엔진>[:<언어>][+hints]`예요. 기본 설정은 `ko, qwen, qwen:ko, qwen+hints, qwen-fast, qwen-fast+hints`예요. 언어를 섞어 쓰는 강의라면 자동 감지(`qwen`)와 한국어 고정(`qwen:ko`) 중 어느 쪽이 나은지도 여기서 비교할 수 있어요.
+- 결과는 `output/<녹음>/벤치마크/<시각>/`에 설정별 `.txt`와 `summary.md`로 저장돼요. 표에는 첫 실행(모델 로딩 포함)·재사용 시간, 2시간 환산, 재시도 횟수, 실패 표시 수, CPU 전환 여부가 나와요. 재시도가 많으면 그만큼 느려지고, CPU 전환이 보이면 GPU로 돌지 않은 거예요.
+- `--batch-test`를 주면 인텔 GPU에서 Qwen 조각들을 하나씩 처리할 때와 OpenVINO `ContinuousBatchingPipeline`으로 한꺼번에 처리할 때의 시간을 비교해요. **실험 기능**이에요. OpenVINO 문서의 예제는 CPU만 다루고, 이 방식에서는 언어 지정과 용어 힌트를 넘기는 방법이 문서에 없어서 실제 변환 경로에는 아직 넣지 않았어요. 속도 이득이 확인되면 본 경로에 넣을 수 있어요.
+
+### NPU
+
+노트북 NPU(인텔 AI Boost)는 아직 쓰지 않아요. OpenVINO에서 Qwen3-ASR을 NPU로 돌리는 기능은 아직 정식 릴리스에 들어오지 않았어요. 들어오면 배터리 절약용 선택지로 추가할 수 있어요.
+
 ## 설치와 실행
 
 Python 3.10 이상이 필요합니다. Linux에서 가상환경을 만들 수 없다면 배포판의 Python venv 패키지를 설치하세요. Windows, macOS, Linux에서 저장소 폴더를 연 뒤 아래 명령으로 가상환경과 패키지를 설치합니다.
@@ -169,8 +215,8 @@ output/
 | 도구 | 하는 일 |
 |---|---|
 | `find_recordings` | 다운로드·바탕화면·문서 등에서 최근 녹음/영상/노트 찾기 |
-| `start_transcription` / `get_transcription` | 변환 작업 시작 / 진행률·결과 조회 (긴 텍스트는 offset으로 나눠 받음) |
-| `prepare_lecture_note` | .sdocx를 풀거나 PDF 옆의 녹음을 찾아 변환까지 시작 |
+| `start_transcription` / `get_transcription` | 변환 작업 시작 / 진행률·결과 조회 (긴 텍스트는 offset으로 나눠 받음). `hints`로 용어 힌트 전달 |
+| `prepare_lecture_note` | .sdocx를 풀거나 PDF 옆의 녹음을 찾아 변환까지 시작. 슬라이드 용어를 자동으로 힌트로 넣음 |
 | `read_pdf_text` | PDF 페이지별 텍스트 |
 | `save_book` | 원고를 `.md` + `.html`로 `output/<노트>/정리본`에 저장 (출력 폴더 밖에는 쓰지 않음) |
 | `check_setup` | 설치·GPU 상태 점검과 10초 시험 변환 |
@@ -182,11 +228,13 @@ Windows 예시입니다. macOS와 Linux에서는 Python 경로를 `.venv/bin/pyt
 ```
 .venv\Scripts\python transcribe.py 녹음.m4a
 .venv\Scripts\python transcribe.py lecture.mp4 --engine qwen --lang en
+.venv\Scripts\python transcribe.py 녹음.m4a --engine qwen --slides 강의.pdf
+.venv\Scripts\python bench.py 녹음.m4a --slides 강의.pdf
 ```
 
 ## 테스트
 
-모델 없이 핵심 동작(결과 저장 위치, 반복 인식 복구, 이어하기, Cohere 조각 타임스탬프, GPU 선택과 CPU 전환, 녹음 자르기, 삼성노트 풀기, 책 HTML, 자가 진단)을 확인합니다. GitHub에 push하면 Ubuntu·Windows에서 자동으로 돌아요.
+모델 없이 핵심 동작(결과 저장 위치, 반복 인식 복구, 이어하기, Cohere 조각 타임스탬프, GPU 선택과 CPU 전환, 녹음 자르기, 삼성노트 풀기, 책 HTML, 자가 진단, 슬라이드 용어 힌트, qwen-fast, OpenVINO 캐시, 벤치마크)을 확인합니다. GitHub에 push하면 Ubuntu·Windows에서 자동으로 돌아요.
 
 ```bash
 pip install pytest
@@ -201,7 +249,8 @@ Claude (클라우드) ⇄ Claude 데스크톱 앱 ⇄ transcribe_mcp.py (stdio) 
 
 - `transcribe.py`: 변환 엔진 (CLI 겸용)
 - `transcribe_mcp.py`: MCP 서버
-- `lecture_tools.py`: 노트 풀기, PDF 텍스트, 책 HTML 생성
+- `lecture_tools.py`: 노트 풀기, PDF 텍스트, 슬라이드 용어 뽑기, 책 HTML 생성
+- `bench.py`: 엔진·모델·힌트 조합별 속도와 결과 비교
 - `register_claude.py`: `claude_desktop_config.json`에 서버 등록 (기존 설정은 `.bak`으로 백업)
 
 ## 모델 라이선스
@@ -211,7 +260,7 @@ Claude (클라우드) ⇄ Claude 데스크톱 앱 ⇄ transcribe_mcp.py (stdio) 
 - `batiai/batisay-ko-turbo` (기본 한국어 엔진): BatiAI Community 라이선스. 개인·연구용은 무료, 일정 규모 이상 상업적 이용은 별도 계약 필요
 - faster-whisper, mlx-whisper (ko 엔진 실행기): MIT
 - `CohereLabs/cohere-transcribe-03-2026`: Apache 2.0, Hugging Face 약관 동의 필요(게이트 모델)
-- `Qwen/Qwen3-ASR-1.7B` (및 `-hf`·mlx-community 변환본): Apache 2.0
+- `Qwen/Qwen3-ASR-1.7B`, `Qwen/Qwen3-ASR-0.6B` (및 `-hf`·mlx-community 변환본): Apache 2.0
 
 ## 한계
 
