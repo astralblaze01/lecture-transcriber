@@ -355,6 +355,14 @@ def _python_version_via_launcher(v) -> bool:
         return False
 
 
+def _export_child_env():
+    """변환 하위 프로세스용 환경 변수. 출력이 파일·파이프로 갈 때 한글 Windows(cp949) 콘솔 인코딩에서
+    진행 표시줄 문자(•)를 못 써서 변환이 통째로 실패하는 것을 막으려고 UTF-8로 고정."""
+    env = dict(os.environ)
+    env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    return env
+
+
 def ensure_export_env(env=None, packages=EXPORT_PACKAGES) -> str:
     """OpenVINO 변환 전용 가상환경(Python 3.10~3.13)을 만들고 변환기를 설치(최초 1회).
     그 가상환경의 python 경로를 돌려줌."""
@@ -450,7 +458,7 @@ def _ensure_ov_model(repo: str, model_dir: Path) -> str:
             cmd = [python, "-m", "optimum.commands.optimum_cli", "export", "openvino",
                    "--model", repo, "--task", "automatic-speech-recognition-with-past",
                    "--weight-format", "fp16", str(staging)]
-            result = subprocess.run(cmd, stdout=sys.stderr, stderr=sys.stderr)
+            result = subprocess.run(cmd, stdout=sys.stderr, stderr=sys.stderr, env=_export_child_env())
             if result.returncode != 0 or not (staging / "openvino_encoder_model.xml").is_file():
                 raise _OVStartError(f"{repo} OpenVINO 변환 실패")
             _ensure_ov_tokenizers(staging)
@@ -852,7 +860,7 @@ def ensure_qwen_ov_model(variant="qwen"):
                 [python, "-m", "optimum.commands.optimum_cli", "export", "openvino",
                  "--model", source, "--task", "automatic-speech-recognition-with-past",
                  "--trust-remote-code", "--weight-format", "int8", str(staging)],
-                stdout=sys.stderr, stderr=sys.stderr, check=True,
+                stdout=sys.stderr, stderr=sys.stderr, check=True, env=_export_child_env(),
             )
             try:
                 staging.rename(out_dir)

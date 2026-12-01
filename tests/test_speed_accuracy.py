@@ -177,6 +177,8 @@ def test_export_qwen_fast_uses_small_checkpoint(monkeypatch, tmp_path):
 
     def fake_run(cmd, **kw):
         commands.append(cmd)
+        # 한글 Windows에서 출력이 파일로 갈 때 변환기가 cp949로 죽지 않게 UTF-8 강제
+        assert kw["env"]["PYTHONUTF8"] == "1" and kw["env"]["PYTHONIOENCODING"] == "utf-8"
         Path(cmd[-1]).mkdir(parents=True)
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert tr.ensure_qwen_ov_model("qwen-fast") == str(out)
