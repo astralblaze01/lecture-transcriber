@@ -6,12 +6,14 @@
   ko      : batiai/batisay-ko-turbo (Whisper turbo 한국어 파인튜닝, 타임스탬프 O) ← 한국어 추천
   cohere  : CohereLabs/cohere-transcribe-03-2026 (오픈 ASR 리더보드 1위, 약 20초 단위 타임스탬프, GPU 권장)
   qwen    : Qwen/Qwen3-ASR-1.7B (52개 언어·방언, 약 30초 단위 타임스탬프, Apple Silicon은 MLX로 실행)
+  qwen-fast: Qwen/Qwen3-ASR-0.6B (qwen과 같은 방식, 더 작고 빠른 모델)
 
 사용
   python transcribe.py 녹음.m4a                       # ko 엔진
   python transcribe.py 녹음.m4a --engine qwen --lang en
   python transcribe.py 녹음.m4a --engine cohere
   python transcribe.py 녹음.m4a --engine qwen
+  python transcribe.py 녹음.m4a --engine qwen --slides 강의.pdf   # 슬라이드 용어를 힌트로
   (GPU 자동 사용: Apple Silicon Mac → MLX, NVIDIA → CUDA, 인텔 내장/Arc → OpenVINO(ko 엔진),
    없으면 CPU. --cpu로 끌 수 있음)
 결과
@@ -34,7 +36,8 @@ HERE = Path(__file__).resolve().parent
 KO_REPO = "batiai/batisay-ko-turbo"
 KO_DIR = HERE / "models" / "batisay-ko-turbo-ct2"
 
-ENGINES = ("ko", "cohere", "qwen")
+ENGINES = ("ko", "cohere", "qwen", "qwen-fast")
+QWEN_ENGINES = ("qwen", "qwen-fast")
 
 # 진행 메시지는 전부 stderr로 (MCP는 stdout을 통신용으로 쓰기 때문)
 def log(*a):
@@ -159,13 +162,40 @@ def _decode_from(audio, start_at):
     return wav[int(start_at * SR):], len(wav) / SR
 
 
-def run_whisper(audio, lang, model, gpu=None, on_progress=None, start_at=0.0):
+# ---------- 용어 힌트 ----------
+# 슬라이드에서 뽑은 전문 용어를 모델에 미리 알려 줌. 교수님이 한국어 문장 사이에 영어 용어를 섞어 말할 때
+# 용어가 한글 발음으로 적히거나 엉뚱한 단어로 바뀌는 것을 줄이려는 것.
+# Qwen3-ASR은 system 프롬프트(context)로, Whisper 계열은 이전 문맥(hotwords/initial_prompt)으로 넣음.
+WHISPER_HINT_CHARS = 300   # Whisper는 이전 문맥이 224토큰까지라 짧게
+QWEN_HINT_CHARS = 1500
+
+
+def _clip_hints(hints, limit):
+    """힌트를 limit 글자 안으로 자름(단어 중간에서 자르지 않음). 없으면 None."""
+    hints = " ".join((hints or "").split())
+    if len(hints) <= limit:
+        return hints or None
+    cut = hints[:limit]
+    return cut[:cut.rfind(" ")].rstrip(",") if " " in cut else cut
+
+
+def qwen_context(hints):
+    """Qwen3-ASR system 프롬프트로 넣을 배경 텍스트. 이 자리는 지시문이 아니라 용어·배경 글을 넣는 곳이라
+    (Qwen 공식 사용법: 핫워드·도메인 용어 목록) 짧은 머리말과 용어만 넣음."""
+    hints = _clip_hints(hints, QWEN_HINT_CHARS)
+    return f"강의 자료의 용어: {hints}" if hints else None
+
+
+def run_whisper(audio, lang, model, gpu=None, on_progress=None, start_at=0.0, hints=None):
     """faster-whisper로 변환 (ko 엔진의 CPU·NVIDIA 경로). model은 CTranslate2 모델 폴더."""
     m = _whisper_model(model, gpu)
     # 반복 구간을 다시 변환하려면 원본 파형이 필요해서 한 번만 디코딩해 둠
     # (faster-whisper도 내부에서 어차피 전체를 디코딩하므로 메모리 사용은 같음)
     wav, total = _decode_from(audio, start_at)
-    segments, _ = m.transcribe(wav, language=lang, vad_filter=True)
+    options = {}
+    if hints := _clip_hints(hints, WHISPER_HINT_CHARS):
+        options["hotwords"] = hints  # 모든 30초 창에 이전 문맥으로 들어감
+    segments, _ = m.transcribe(wav, language=lang, vad_filter=True, **options)
     for seg in segments:
         if on_progress and total:
             on_progress(min((start_at + seg.end) / total, 1.0))
@@ -205,20 +235,21 @@ def gpu_backend(gpu=None) -> str:
     return "cpu"
 
 
-def run_ko(audio, gpu=None, on_progress=None, start_at=0.0, **_):
+def run_ko(audio, gpu=None, on_progress=None, start_at=0.0, hints=None, **_):
     backend = gpu_backend(gpu)
+    extra = {"hints": hints} if hints else {}
     try:
         if backend == "mlx":
             yield from run_mlx(audio, ensure_ko_mlx_model(), "ko", on_progress=on_progress,
-                               start_at=start_at)
+                               start_at=start_at, **extra)
             return
         if backend == "openvino":
             yield from run_openvino(audio, ensure_ko_ov_model(), "ko", on_progress=on_progress,
-                                    start_at=start_at)
+                                    start_at=start_at, **extra)
             return
     except _GPUStartError as e:
         log(f"GPU({backend})로 시작하지 못해 CPU로 바꿔요: {e}")
-    yield from run_whisper(audio, "ko", ensure_ko_model(), gpu, on_progress, start_at)
+    yield from run_whisper(audio, "ko", ensure_ko_model(), gpu, on_progress, start_at, **extra)
 
 
 # ---------- 인텔 GPU (OpenVINO) ----------
@@ -251,6 +282,24 @@ def ov_device():
         return None
     # 내장+외장이 같이 있으면 GPU.1이 보통 외장(Arc)
     return sorted(gpus)[-1] if len(gpus) > 1 else gpus[0]
+
+
+OV_CACHE_DIR = HERE / "models" / "ov-cache"
+
+
+def _ov_pipeline(cls, model_dir, device):
+    """OpenVINO 파이프라인 생성. 컴파일 결과를 OV_CACHE_DIR에 캐시해서, MCP 서버가 다시 떠도
+    두 번째부터는 GPU 커널을 새로 컴파일하지 않고 바로 불러옴. 캐시 옵션을 못 받는 버전이면 캐시 없이 만듦."""
+    if os.environ.get("TRANSCRIBE_NO_OV_CACHE"):
+        return cls(model_dir, device)
+    try:
+        OV_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        return cls(model_dir, device, CACHE_DIR=str(OV_CACHE_DIR))
+    except (TypeError, RuntimeError) as exc:
+        if isinstance(exc, RuntimeError) and "cache" not in str(exc).lower():
+            raise
+        log(f"OpenVINO 컴파일 캐시 없이 불러와요: {type(exc).__name__}: {exc}")
+        return cls(model_dir, device)
 
 
 def intel_gpu_available() -> bool:
@@ -304,6 +353,14 @@ def _python_version_via_launcher(v) -> bool:
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def _export_child_env():
+    """변환 하위 프로세스용 환경 변수. 출력이 파일·파이프로 갈 때 한글 Windows(cp949) 콘솔 인코딩에서
+    진행 표시줄 문자(•)를 못 써서 변환이 통째로 실패하는 것을 막으려고 UTF-8로 고정."""
+    env = dict(os.environ)
+    env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    return env
 
 
 def ensure_export_env(env=None, packages=EXPORT_PACKAGES) -> str:
@@ -401,7 +458,7 @@ def _ensure_ov_model(repo: str, model_dir: Path) -> str:
             cmd = [python, "-m", "optimum.commands.optimum_cli", "export", "openvino",
                    "--model", repo, "--task", "automatic-speech-recognition-with-past",
                    "--weight-format", "fp16", str(staging)]
-            result = subprocess.run(cmd, stdout=sys.stderr, stderr=sys.stderr)
+            result = subprocess.run(cmd, stdout=sys.stderr, stderr=sys.stderr, env=_export_child_env())
             if result.returncode != 0 or not (staging / "openvino_encoder_model.xml").is_file():
                 raise _OVStartError(f"{repo} OpenVINO 변환 실패")
             _ensure_ov_tokenizers(staging)
@@ -457,9 +514,17 @@ def _has_transcription_loop(text: str) -> bool:
     return any(len(match[0]) >= 35 for match in _REPEATED_PHRASE.finditer(text))
 
 
-def _openvino_rows(pipe, audio, lang):
-    result = pipe.generate(audio.tolist(), language=f"<|{lang}|>", task="transcribe",
-                           return_timestamps=True)
+def _openvino_rows(pipe, audio, lang, hints=None):
+    options = {"hotwords": hints} if hints else {}
+    try:
+        result = pipe.generate(audio.tolist(), language=f"<|{lang}|>", task="transcribe",
+                               return_timestamps=True, **options)
+    except (TypeError, RuntimeError) as exc:
+        if not options or "hotword" not in str(exc).lower():
+            raise
+        log(f"이 OpenVINO 버전은 용어 힌트(hotwords)를 지원하지 않아 힌트 없이 변환해요: {exc}")
+        result = pipe.generate(audio.tolist(), language=f"<|{lang}|>", task="transcribe",
+                               return_timestamps=True)
     chunks = result.chunks or []
     if chunks and isinstance(chunks[0], (list, tuple)):
         chunks = chunks[0]
@@ -501,11 +566,11 @@ def _openvino_whisper_pipe(model_dir, device):
         if key not in _models:
             log(f"모델 로드 중: {model_dir} (OpenVINO {device})")
             Pipe = getattr(ovg, "ASRPipeline", None) or ovg.WhisperPipeline
-            _models[key] = Pipe(model_dir, device)
+            _models[key] = _ov_pipeline(Pipe, model_dir, device)
         return _models[key]
 
 
-def run_openvino(audio, model_dir, lang="ko", device=None, on_progress=None, start_at=0.0):
+def run_openvino(audio, model_dir, lang="ko", device=None, on_progress=None, start_at=0.0, hints=None):
     try:
         device = device or ov_device() or "CPU"
         pipe = _openvino_whisper_pipe(model_dir, device)
@@ -516,9 +581,10 @@ def run_openvino(audio, model_dir, lang="ko", device=None, on_progress=None, sta
 
     cuts = _cut_points(wav, sr)
     total = full
+    hints = _clip_hints(hints, WHISPER_HINT_CHARS)
     for a, b in zip(cuts, cuts[1:]):
         piece = wav[int(a * sr):int(b * sr)]
-        rows = _openvino_rows(pipe, piece, lang)
+        rows = _openvino_rows(pipe, piece, lang, hints) if hints else _openvino_rows(pipe, piece, lang)
         for offset, text in _retry_openvino_loops(pipe, piece, sr, lang, rows):
             yield start_at + a + offset, text
         if on_progress and total:
@@ -654,7 +720,7 @@ def _mlx_rows(model, audio, lang, **options):
             if seg["text"].strip()]
 
 
-def run_mlx(audio, model, lang="ko", on_progress=None, start_at=0.0):
+def run_mlx(audio, model, lang="ko", on_progress=None, start_at=0.0, hints=None):
     """Apple Silicon GPU로 변환. 약 5분 조각씩 처리해서 진행률·이어하기가 되게 함.
     조용한 구간은 건너뜀(faster-whisper의 vad_filter와 같은 역할, 무음에서 헛말 방지).
     mlx-whisper의 clip_timestamps는 구간 사이를 실제로 건너뛰지 않아서 말소리 구간마다 따로 부름."""
@@ -672,11 +738,12 @@ def run_mlx(audio, model, lang="ko", on_progress=None, start_at=0.0):
         raise _MLXStartError(f"{type(e).__name__}: {e}") from e
 
     cuts = _cut_points(wav, SR, spans=spans)
+    prompt = {"initial_prompt": h} if (h := _clip_hints(hints, WHISPER_HINT_CHARS)) else {}
     for a, b in zip(cuts, cuts[1:]):
         clips = _clips_in(spans, a, b) if spans is not None else [[0.0, b - a]]
         for cs, ce in clips:
             piece = wav[int((a + cs) * SR):int((a + ce) * SR)]
-            rows = _mlx_rows(model, piece, lang)
+            rows = _mlx_rows(model, piece, lang, **prompt)
             retry = lambda clip: _mlx_rows(model, clip, lang, temperature=(0.2, 0.4, 0.6))  # noqa: E731
             for offset, text in _retry_loops(retry, piece, SR, rows):
                 yield start_at + a + cs + offset, text
@@ -750,55 +817,73 @@ def run_cohere(audio, lang="ko", on_progress=None, start_at=0.0, **_):
 # ---------- Qwen3-ASR ----------
 # 모델이 타임스탬프를 주지 않아서 cohere처럼 조용한 틈에서 약 30초씩 잘라 조각 시작 시각을 붙임.
 # 말소리가 없는 조각은 건너뛰고, 조각 앞뒤 무음은 잘라서 시각이 말 시작에 맞게 함.
+# 엔진 'qwen'은 1.7B, 'qwen-fast'는 0.6B. 처리 방식은 같고 모델 크기만 다름.
 QWEN_REPO = "Qwen/Qwen3-ASR-1.7B-hf"                  # transformers(CPU·CUDA)용 공식 변환본
 QWEN_MLX_REPO = "mlx-community/Qwen3-ASR-1.7B-8bit"   # Apple Silicon(MLX)용
+QWEN_FAST_REPO = "Qwen/Qwen3-ASR-0.6B-hf"
+QWEN_FAST_MLX_REPO = "mlx-community/Qwen3-ASR-0.6B-8bit"
 QWEN_PIECE_S = 30
 QWEN_MAX_TOKENS = 512
 
 
 QWEN_OV_DIR = HERE / "models" / "qwen3-asr-1.7b-ov-int8"
+QWEN_FAST_OV_DIR = HERE / "models" / "qwen3-asr-0.6b-ov-int8"
 QWEN_EXPORT_ENV = HERE / ".venv-export-qwen"
 QWEN_EXPORT_PACKAGES = ("optimum-intel[openvino]==2.2.0", "qwen-asr==0.0.6",
                         "openvino==2026.4.1", "openvino-tokenizers==2026.4.1.0")
 
 
-def ensure_qwen_ov_model():
+def _qwen_variant(variant):
+    """엔진 이름 → (OpenVINO 폴더, 원본 체크포인트, transformers 저장소, MLX 저장소, 이름).
+    전역 변수를 부를 때마다 읽어서 테스트나 설정에서 바꿀 수 있게 함."""
+    if variant == "qwen-fast":
+        return QWEN_FAST_OV_DIR, "Qwen/Qwen3-ASR-0.6B", QWEN_FAST_REPO, QWEN_FAST_MLX_REPO, "Qwen3-ASR 0.6B"
+    if variant != "qwen":
+        raise ValueError(f"알 수 없는 Qwen 엔진: {variant}")
+    return QWEN_OV_DIR, "Qwen/Qwen3-ASR-1.7B", QWEN_REPO, QWEN_MLX_REPO, "Qwen3-ASR 1.7B"
+
+
+def ensure_qwen_ov_model(variant="qwen"):
     """Export the original Qwen checkpoint in an isolated environment."""
     import subprocess
     import tempfile
 
+    out_dir, source, *_ = _qwen_variant(variant)
     with _models_lock:
-        if QWEN_OV_DIR.is_dir():
-            return str(QWEN_OV_DIR)
+        if out_dir.is_dir():
+            return str(out_dir)
         python = ensure_export_env(QWEN_EXPORT_ENV, QWEN_EXPORT_PACKAGES)
-        QWEN_OV_DIR.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="qwen-export-", dir=QWEN_OV_DIR.parent) as temp:
+        out_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="qwen-export-", dir=out_dir.parent) as temp:
             staging = Path(temp) / "model"
             subprocess.run(
                 [python, "-m", "optimum.commands.optimum_cli", "export", "openvino",
-                 "--model", "Qwen/Qwen3-ASR-1.7B", "--task", "automatic-speech-recognition-with-past",
+                 "--model", source, "--task", "automatic-speech-recognition-with-past",
                  "--trust-remote-code", "--weight-format", "int8", str(staging)],
-                stdout=sys.stderr, stderr=sys.stderr, check=True,
+                stdout=sys.stderr, stderr=sys.stderr, check=True, env=_export_child_env(),
             )
             try:
-                staging.rename(QWEN_OV_DIR)
+                staging.rename(out_dir)
             except FileExistsError:
-                if not QWEN_OV_DIR.is_dir():
+                if not out_dir.is_dir():
                     raise
-    return str(QWEN_OV_DIR)
+    return str(out_dir)
 
 
-def _qwen_openvino(device):
+def _qwen_openvino(device, variant="qwen", context=None):
     from openvino_genai import ASRPipeline, StreamingStatus
 
-    if not QWEN_OV_DIR.is_dir():
-        raise _OVStartError("Qwen OpenVINO 모델이 필요해요: install.py --intel-gpu --export-qwen --skip-models")
-    key = ("qwen-openvino", str(QWEN_OV_DIR), device)
+    model_dir, *_ = _qwen_variant(variant)
+    if not model_dir.is_dir():
+        flag = "--export-qwen-fast" if variant == "qwen-fast" else "--export-qwen"
+        raise _OVStartError(f"Qwen OpenVINO 모델이 필요해요: install.py --intel-gpu {flag} --skip-models")
+    key = ("qwen-openvino", str(model_dir), device)
     with _models_lock:
         if key not in _models:
-            log(f"모델 로드 중: {QWEN_OV_DIR.name} (Intel OpenVINO {device})")
-            _models[key] = ASRPipeline(str(QWEN_OV_DIR), device)
+            log(f"모델 로드 중: {model_dir.name} (Intel OpenVINO {device})")
+            _models[key] = _ov_pipeline(ASRPipeline, str(model_dir), device)
         model = _models[key]
+    hint = {"context": context}  # 지원하지 않는 버전이면 첫 호출에서 None으로 바꾸고 계속
 
     def run(piece, language):
         fragments = []
@@ -816,12 +901,26 @@ def _qwen_openvino(device):
                     repeated = text
             return StreamingStatus.STOP if repeated is not None else StreamingStatus.RUNNING
 
+        def generate():
+            nonlocal fragments, size, next_check, repeated
+            fragments, size, next_check, repeated = [], 0, 64, None
+            options = {"language": language} if language is not None else {}
+            if hint["context"]:
+                options["context"] = hint["context"]
+            return model.generate(
+                piece.tolist(), max_new_tokens=QWEN_MAX_TOKENS, streamer=stop_on_loop, **options,
+            )
+
         with _models_lock:
             try:
-                options = {"language": language} if language is not None else {}
-                result = model.generate(
-                    piece.tolist(), max_new_tokens=QWEN_MAX_TOKENS, streamer=stop_on_loop, **options,
-                )
+                try:
+                    result = generate()
+                except (TypeError, RuntimeError) as exc:
+                    if not hint["context"] or "context" not in str(exc).lower():
+                        raise
+                    log(f"이 OpenVINO 버전은 Qwen 용어 힌트(context)를 지원하지 않아 힌트 없이 변환해요: {exc}")
+                    hint["context"] = None
+                    result = generate()
             except RuntimeError:
                 if _models.get(key) is model:
                     del _models[key]
@@ -848,42 +947,62 @@ def _qwen_language(lang):
     raise ValueError(f"qwen 엔진이 지원하지 않는 언어: {lang} (가능: {', '.join(sorted(LANGUAGE_CODE_TO_NAME))})")
 
 
-def _qwen_mlx():
+def _accepts(fn, name):
+    """fn이 name 인자를 받는지 (설치된 라이브러리 버전에 따라 다른 옵션을 안전하게 넘기려고)."""
+    import inspect
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+
+
+def _qwen_mlx(variant="qwen", context=None):
     """Apple Silicon GPU용 Qwen3-ASR. (조각 → 텍스트) 함수를 돌려줌."""
     from mlx_audio.stt.utils import load_model
 
-    key = ("qwen-mlx", QWEN_MLX_REPO)
+    *_, repo, _name = _qwen_variant(variant)
+    key = ("qwen-mlx", repo)
     with _models_lock:
         if key not in _models:
-            log(f"모델 로드 중: {QWEN_MLX_REPO} (Apple GPU, MLX)")
-            _models[key] = load_model(QWEN_MLX_REPO)
+            log(f"모델 로드 중: {repo} (Apple GPU, MLX)")
+            _models[key] = load_model(repo)
     model = _models[key]
+    options = {}
+    if context:
+        if _accepts(model.generate, "context"):
+            options["context"] = context
+        else:
+            log("설치된 mlx-audio가 Qwen 용어 힌트(context)를 받지 않아 힌트 없이 변환해요.")
 
     def run(piece, language):
         with _models_lock:
-            out = model.generate(piece, language=language, max_tokens=QWEN_MAX_TOKENS)
+            out = model.generate(piece, language=language, max_tokens=QWEN_MAX_TOKENS, **options)
         return (out.text or "").strip()
     return run
 
 
-def _qwen_torch(gpu=None):
+def _qwen_torch(gpu=None, variant="qwen", context=None):
     """transformers용 Qwen3-ASR (NVIDIA GPU가 있으면 CUDA, 아니면 CPU)."""
     import torch
     from transformers import AutoProcessor, Qwen3ASRForConditionalGeneration
 
+    _dir, _source, repo, _mlx, _name = _qwen_variant(variant)
     device = "cuda" if gpu is not False and torch.cuda.is_available() else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
-    key = ("qwen-hf", QWEN_REPO, device)
+    key = ("qwen-hf", repo, device)
     with _models_lock:
         if key not in _models:
-            log(f"모델 로드 중: {QWEN_REPO} ({device})")
-            processor = AutoProcessor.from_pretrained(QWEN_REPO)
-            model = Qwen3ASRForConditionalGeneration.from_pretrained(QWEN_REPO, dtype=dtype)
+            log(f"모델 로드 중: {repo} ({device})")
+            processor = AutoProcessor.from_pretrained(repo)
+            model = Qwen3ASRForConditionalGeneration.from_pretrained(repo, dtype=dtype)
             _models[key] = (processor, model.to(device).eval())
     processor, model = _models[key]
+    # transformers는 system 프롬프트(용어 힌트)를 prompt 인자로 받음
+    options = {"prompt": context} if context and _accepts(processor.apply_transcription_request, "prompt") else {}
 
     def run(piece, language):
-        inputs = processor.apply_transcription_request(piece, language=language).to(device, dtype)
+        inputs = processor.apply_transcription_request(piece, language=language, **options).to(device, dtype)
         with torch.inference_mode():
             ids = model.generate(**inputs, max_new_tokens=QWEN_MAX_TOKENS)
         out = processor.decode(ids[:, inputs["input_ids"].shape[1]:], return_format="parsed")
@@ -935,28 +1054,35 @@ def _recover_qwen_openvino(piece, transcribe_piece, device, detected=None, *, tr
     return text if _usable_qwen_text(text) else ""
 
 
-def run_qwen(audio, lang=None, gpu=None, on_progress=None, start_at=0.0, **_):
+def run_qwen(audio, lang=None, gpu=None, on_progress=None, start_at=0.0, variant="qwen", hints=None, **_):
+    """variant: 'qwen'(1.7B) | 'qwen-fast'(0.6B). hints: 슬라이드 용어 등 (system 프롬프트로 들어감)."""
     backend = gpu_backend(gpu)
     automatic = backend == "openvino" and (lang is None or lang == "auto")
     language = None if automatic else _qwen_language(lang if lang and lang != "auto" else "ko")
+    # 기본값과 다를 때만 넘김 (모델 로더를 바꿔 끼우는 테스트·확장과 호환되게)
+    extra = {}
+    if variant != "qwen":
+        extra["variant"] = variant
+    if context := qwen_context(hints):
+        extra["context"] = context
     run = None
     if backend == "mlx":
         try:
-            run = _qwen_mlx()
+            run = _qwen_mlx(**extra)
         except Exception as exc:  # noqa: BLE001  (설치·내려받기 문제면 CPU로)
             log(f"Qwen3-ASR을 Apple GPU(MLX)로 시작하지 못해 CPU로 바꿔요: {type(exc).__name__}: {exc}")
     device = None
     if backend == "openvino":
         try:
             device = ov_device()
-            run = _qwen_openvino(device)
+            run = _qwen_openvino(device, **extra)
         except Exception as exc:  # noqa: BLE001 (import, model or device initialization)
             log(f"Qwen3-ASR Intel GPU 시작 실패, CPU로 전환: {exc}")
             gpu = False
             backend = "cpu"
     if run is None:
         language = language or _qwen_language("ko")
-        run = _qwen_torch(gpu)
+        run = _qwen_torch(gpu, **extra)
 
     def transcribe_piece(piece, auto=False):
         nonlocal run, backend, language
@@ -967,7 +1093,7 @@ def run_qwen(audio, lang=None, gpu=None, on_progress=None, start_at=0.0, **_):
                 log(f"Qwen3-ASR Intel GPU 추론 실패, 현재 조각부터 CPU로 전환: {exc}")
                 backend = "cpu"
             language = language or _qwen_language("ko")
-            run = _qwen_torch(False)
+            run = _qwen_torch(False, **extra)
         return run(piece, language), None
 
     wav, total = _decode_from(audio, start_at)
@@ -997,14 +1123,18 @@ def run_qwen(audio, lang=None, gpu=None, on_progress=None, start_at=0.0, **_):
             on_progress(min((start_at + b) / total, 1.0))
 
 
-def transcribe(audio, engine="ko", lang=None, gpu=None, on_progress=None, start_at=0.0):
-    """엔진을 골라 (시작초, 텍스트)를 차례로 돌려줌. start_at초부터 시작할 수 있음(이어하기용)."""
+def transcribe(audio, engine="ko", lang=None, gpu=None, on_progress=None, start_at=0.0, hints=None):
+    """엔진을 골라 (시작초, 텍스트)를 차례로 돌려줌. start_at초부터 시작할 수 있음(이어하기용).
+    hints: 강의 자료의 전문 용어 (ko·qwen·qwen-fast 엔진이 인식에 참고, cohere는 무시)."""
+    extra = {"hints": hints} if hints else {}
     if engine == "ko":
-        return run_ko(audio, gpu=gpu, on_progress=on_progress, start_at=start_at)
+        return run_ko(audio, gpu=gpu, on_progress=on_progress, start_at=start_at, **extra)
     if engine == "cohere":
         return run_cohere(audio, lang or "ko", on_progress=on_progress, start_at=start_at)
-    if engine == "qwen":
-        return run_qwen(audio, lang, gpu, on_progress=on_progress, start_at=start_at)
+    if engine in QWEN_ENGINES:
+        if engine != "qwen":
+            extra["variant"] = engine
+        return run_qwen(audio, lang, gpu, on_progress=on_progress, start_at=start_at, **extra)
     raise ValueError(f"알 수 없는 엔진: {engine} (가능: {', '.join(ENGINES)})")
 
 
@@ -1102,7 +1232,7 @@ def _resume_point(part: Path):
 
 
 def transcribe_to_file(audio, engine="ko", lang=None, gpu=None, on_progress=None, echo=False, *,
-                       force=False) -> Path:
+                       force=False, hints=None) -> Path:
     """녹음을 <출력 폴더>/<이름>/<이름>.<engine>.txt로 변환. 중간에 끊겨도 다음 실행 때 끊긴 지점부터 이어서 함.
     변환 중에는 <이름>.<engine>.txt.part에 한 줄씩 바로 저장하고, 끝까지 성공하면 이름을 바꿈."""
     work_dir(audio, create=True)
@@ -1120,7 +1250,8 @@ def transcribe_to_file(audio, engine="ko", lang=None, gpu=None, on_progress=None
     if start_at:
         log(f"이어서 변환: {fmt(start_at)}부터")
     with part.open("a" if start_at else "w", encoding="utf-8") as f:
-        for start, text in transcribe(audio, engine, lang, gpu, on_progress, start_at):
+        extra = {"hints": hints} if hints else {}
+        for start, text in transcribe(audio, engine, lang, gpu, on_progress, start_at, **extra):
             line = format_line(start, text)
             if echo:
                 print(line, flush=True)
@@ -1157,8 +1288,13 @@ def qwen_status() -> str:
             from openvino_genai import ASRPipeline  # noqa: F401
         except (ImportError, OSError):
             return "CPU — OpenVINO GenAI ASRPipeline 필요"
-        if QWEN_OV_DIR.is_dir():
-            return f"Intel OpenVINO {ov_device()} — 모델 준비됨 (실제 추론은 qwen으로 확인)"
+        ready = [name for name, d in (("qwen 1.7B", QWEN_OV_DIR), ("qwen-fast 0.6B", QWEN_FAST_OV_DIR))
+                 if d.is_dir()]
+        if ready:
+            missing = "" if len(ready) == 2 else (
+                " · qwen-fast는 install.py --intel-gpu --export-qwen-fast --skip-models로 추가" if QWEN_OV_DIR.is_dir()
+                else " · qwen은 install.py --intel-gpu --export-qwen --skip-models로 추가")
+            return f"Intel OpenVINO {ov_device()} — 준비됨: {', '.join(ready)}{missing}"
         return "CPU — Intel GPU 감지, install.py --intel-gpu --export-qwen --skip-models 필요"
     return "transformers (CUDA 또는 CPU)"
 
@@ -1189,6 +1325,9 @@ def doctor(run_test: bool = True) -> str:
     lines.append(f"자동 선택: {backend}")
     lines.append(f"qwen 엔진: {qwen_status()}")
     lines.append(f"결과 저장 폴더: {output_root()}")
+    if backend == "openvino":
+        cached = OV_CACHE_DIR.is_dir() and any(OV_CACHE_DIR.iterdir())
+        lines.append(f"OpenVINO 컴파일 캐시: {OV_CACHE_DIR} ({'있음' if cached else '아직 없음 — 첫 변환 때 만들어짐'})")
 
     models = {"ko (CPU·CUDA)": KO_DIR, "ko (Apple GPU)": KO_MLX_DIR, "ko (인텔 GPU)": KO_OV_DIR}
     ready = [name for name, d in models.items() if d.is_dir() and any(d.iterdir())]
@@ -1236,6 +1375,14 @@ def doctor(run_test: bool = True) -> str:
     return "\n".join(lines)
 
 
+def slide_hints(pdfs) -> str:
+    """슬라이드 PDF들에서 뽑은 용어 힌트."""
+    if not pdfs:
+        return ""
+    import lecture_tools
+    return lecture_tools.slide_terms(pdfs)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("audio", nargs="?", help="mp3, m4a, wav, mp4 등")
@@ -1246,6 +1393,9 @@ def main():
                    help="GPU 사용 (Apple Silicon MLX, NVIDIA CUDA, ko 엔진은 Intel OpenVINO도)")
     g.add_argument("--cpu", dest="gpu", action="store_const", const=False, help="CPU 강제 사용")
     p.add_argument("--force", action="store_true", help="이미 변환된 결과가 있어도 처음부터 다시")
+    p.add_argument("--slides", nargs="+", metavar="PDF",
+                   help="강의 슬라이드 PDF. 영어 전문 용어를 뽑아 인식 힌트로 씀 (ko·qwen·qwen-fast)")
+    p.add_argument("--hints", help="직접 주는 용어 힌트 (쉼표로 구분). --slides와 같이 쓰면 앞에 붙음")
     p.add_argument("--choose-model", action="store_true", help="녹음과 음성 인식 모델을 직접 선택")
     p.add_argument("--doctor", action="store_true", help="설치·GPU 상태 점검 (짧은 시험 변환 포함)")
     p.set_defaults(gpu=None)
@@ -1257,12 +1407,12 @@ def main():
     if a.choose_model:
         if a.audio is None:
             a.audio = input("녹음 파일 경로를 붙여넣으세요: ").strip().strip('"')
-        choices = {"1": "ko", "2": "qwen", "3": "cohere"}
+        choices = {"1": "ko", "2": "qwen", "3": "qwen-fast", "4": "cohere"}
         print("1. 한국어 특화 BatiSay Turbo (기본)\n2. Qwen3-ASR 1.7B (다국어, Apple Silicon은 MLX)\n"
-              "3. Cohere Transcribe (GPU 권장)")
+              "3. Qwen3-ASR 0.6B (qwen보다 작고 빠름)\n4. Cohere Transcribe (GPU 권장)")
         choice = input("모델 번호 [1]: ").strip() or "1"
         if choice not in choices:
-            p.error("모델 번호는 1, 2, 3 중 하나여야 합니다.")
+            p.error("모델 번호는 1, 2, 3, 4 중 하나여야 합니다.")
         a.engine = choices[choice]
     if not a.audio or not Path(a.audio).is_file():
         p.error("존재하는 녹음 파일 경로를 입력하세요.")
@@ -1270,7 +1420,10 @@ def main():
     if out.exists() and not a.force:
         print(f"이미 변환돼 있어요: {out}  (다시 하려면 --force)")
         return
-    out = transcribe_to_file(a.audio, a.engine, a.lang, a.gpu, echo=True, force=a.force)
+    hints = ", ".join(filter(None, [a.hints, slide_hints(a.slides)])) if (a.hints or a.slides) else None
+    if hints:
+        log(f"용어 힌트: {hints[:200]}{'…' if len(hints) > 200 else ''}")
+    out = transcribe_to_file(a.audio, a.engine, a.lang, a.gpu, echo=True, force=a.force, hints=hints)
     print(f"\n저장 완료: {out}")
 
 

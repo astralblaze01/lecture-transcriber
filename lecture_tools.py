@@ -106,6 +106,102 @@ def pdf_text(pdf: Path, pages: str = "") -> tuple[int, str]:
     return n, "\n\n".join(blocks)
 
 
+# ---------- 슬라이드 용어 → 음성 인식 힌트 ----------
+# 교수님이 한국어 문장 사이에 섞어 말하는 영어 전문 용어(TCP, sliding window, Go-Back-N 등)를
+# 슬라이드에서 뽑아 음성 인식 모델에 미리 알려 줌. 한국어 용어는 형태소 분석 없이 뽑으면 잡음이 많아 제외.
+_LATIN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*(?:[-+/.#'][A-Za-z0-9]+)*[+#]*")
+_STOPWORDS = set("""
+a an the and or but nor not no yes of to in on at by for from with without into onto over under than then
+is are was were be been being am do does did done has have had having can could will would shall should may
+might must it its this that these those there here which who whom whose what when where why how all any both
+each few more most other some such only own same so too very just also as if else while about above below
+between through during before after again further once out up down off he she they them his her their we
+our you your i me my mine us one two three first second third last next new old use used using via per etc
+e.g i.e vs page pages slide slides figure fig table chapter section example examples note notes see
+lecture week part ok yes
+""".split())
+
+
+_JOINERS = {"and", "of", "to", "by", "in", "on", "for"}
+
+
+def _is_word(tok: str) -> bool:
+    """용어 후보가 될 만한 단어인지. 한 글자, PDF에서 단어가 붙어 버린 덩어리(FlagFCSInformation…)는 제외."""
+    if len(tok) < 2 or (len(tok) > 20 and "-" not in tok):
+        return False
+    return not (len(tok) == 2 and tok.islower())
+
+
+def extract_terms(text: str, limit: int = 60) -> list[str]:
+    """텍스트에서 영어 전문 용어를 중요한 순서로 뽑음.
+    여러 단어 용어(2~3단어, 두 번 이상)와 약어·단어를 한 줄로 세워 (나온 횟수 × 가중치) 순으로 고름.
+    가중치: 약어(TCP) 3, 여러 단어 용어·대문자/하이픈 표기 2, 평범한 소문자 단어 1.
+    긴 용어에 포함되는 짧은 용어와, 고른 용어에 들어 있는 단어는 빼서 힌트 길이를 아낌."""
+    from collections import Counter, defaultdict
+
+    words, phrases = Counter(), Counter()
+    forms, first = defaultdict(Counter), {}
+    for line in text.splitlines():
+        tokens = [m.group(0).rstrip(".") for m in _LATIN.finditer(line)]
+        for i, tok in enumerate(tokens):
+            key = tok.lower()
+            first.setdefault(key, len(first))
+            forms[key][tok] += 1
+            if _is_word(tok) and key not in _STOPWORDS:
+                words[key] += 1
+            for n in (2, 3):
+                group = tokens[i:i + n]
+                if len(group) < n or not all(_is_word(g) or (0 < j < n - 1 and g.lower() in _JOINERS)
+                                             for j, g in enumerate(group)):
+                    continue
+                # 앞뒤 단어는 불용어가 아니어야 하고, 가운데만 and/of 같은 연결어 허용 ('Stop and Wait')
+                if any(g.lower() in _STOPWORDS for g in (group[0], group[-1])) or (
+                        n == 3 and group[1].lower() in _STOPWORDS and group[1].lower() not in _JOINERS):
+                    continue
+                if len({g.lower() for g in group}) < n:   # 'TCP TCP' 같은 같은 단어 반복은 용어가 아님
+                    continue
+                phrase = " ".join(group)
+                if phrase not in line:                    # 줄 안에서 실제로 붙어 있던 단어만
+                    continue
+                pkey = phrase.lower()
+                first.setdefault(pkey, len(first))
+                forms[pkey][phrase] += 1
+                phrases[pkey] += 1
+
+    # 두 번 이상 나온 구문만. 더 긴 구문에 늘 같이 나오는 짧은 구문('Send sequence' ⊂ 'Send sequence number')은 버림
+    phrases = {k: c for k, c in phrases.items() if c >= 2}
+    phrases = {k: c for k, c in phrases.items()
+               if not any(k != o and f" {k} " in f" {o} " and oc >= c for o, oc in phrases.items())}
+    in_phrase = {w for k in phrases for w in k.split()}
+
+    def best(key):
+        return forms[key].most_common(1)[0][0]
+
+    def weight(key):
+        surface = best(key)
+        if " " not in surface and surface.isupper() and 2 <= len(surface) <= 8:
+            return 3            # 약어(TCP, ARQ)
+        if " " in surface or surface != surface.lower() or re.search(r"[-+#\d/]", surface):
+            return 2            # 여러 단어 용어, 대문자·하이픈 표기(Go-Back-N, reQuest)
+        return 1                # 평범한 소문자 단어는 뒤로
+
+    candidates = list(phrases.items()) + [(k, c) for k, c in words.items() if k not in in_phrase]
+    candidates.sort(key=lambda kc: (-kc[1] * weight(kc[0]), first[kc[0]]))
+    return [best(k) for k, _ in candidates[:limit]]
+
+
+def slide_terms(pdfs, limit: int = 60) -> str:
+    """강의 PDF들에서 뽑은 용어를 쉼표로 이은 문자열 (음성 인식 힌트용). 읽을 수 없으면 빈 문자열."""
+    texts = []
+    for pdf in pdfs:
+        try:
+            texts.append(pdf_text(Path(pdf))[1])
+        except Exception:  # noqa: BLE001  (힌트는 없어도 변환은 됨)
+            continue
+    text = re.sub(r"^=== p\.\d+ ===$", "", "\n".join(texts), flags=re.M)
+    return ", ".join(extract_terms(text, limit))
+
+
 BOOK_CSS = """
 :root{--ink:#222;--muted:#666;--line:#e3ddd2;--paper:#fffdf8;--mark:#fff1a8;--key-bg:#fff4e5;--key:#c2410c;--note-bg:#f1f4f8;--note:#64748b}
 @media (prefers-color-scheme:dark){:root{--ink:#e8e4dc;--muted:#a8a29a;--line:#3a3631;--paper:#1c1a17;--mark:#5c4d0f;--key-bg:#3a2a18;--key:#fb923c;--note-bg:#252a31;--note:#94a3b8}}

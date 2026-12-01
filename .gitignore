@@ -1,5 +1,6 @@
 *.cohere.txt
 *.qwen.txt
+*.qwen-fast.txt
 *.ko.txt
 *.m4a
 *.mp3

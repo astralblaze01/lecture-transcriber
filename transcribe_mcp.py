@@ -43,7 +43,9 @@ mcp = FastMCP(
         "[녹음 변환] 경로를 모르면 find_recordings로 찾고, 애매하면 사용자에게 확인하세요. "
         "start_transcription 후 get_transcription을 status가 done이 될 때까지 반복 호출하세요. "
         "CPU로 돌면 1시간 녹음에 수십 분 걸릴 수 있으니(GPU·Apple Silicon은 훨씬 빠름) 진행률을 짧게 알려주세요. "
-        "기본 엔진은 Qwen3-ASR(engine='qwen'), Intel GPU에서는 언어를 자동 감지합니다. 언어를 고정하려면 language 코드를 지정하세요.\n"
+        "기본 엔진은 Qwen3-ASR(engine='qwen'), Intel GPU에서는 언어를 자동 감지합니다. 언어를 고정하려면 language 코드를 지정하세요. "
+        "사용자가 빠른 변환을 원하면 engine='qwen-fast'(0.6B)를 쓰세요. "
+        "강의 자료가 있으면 hints에 전문 용어를 쉼표로 넣으면 인식이 좋아집니다(prepare_lecture_note는 슬라이드에서 자동으로 뽑음).\n"
         "[강의를 책으로] 사용자가 노트/PDF와 녹음을 바탕으로 정리·책·요약을 원하면: "
         "1) prepare_lecture_note로 노트를 풀고 녹음 변환을 시작, "
         "2) 기다리는 동안 read_pdf_text로 슬라이드 내용 파악, "
@@ -53,7 +55,9 @@ mcp = FastMCP(
         "원고 규칙: '# 제목' 하나, 슬라이드 묶음마다 '## 장', 세부는 '###'. 녹취의 말투·반복·잡담은 걷어내고 문어체로. "
         "교수님이 강조한 말(중요하다, 시험, 꼭 기억, 반복 설명 등)이 붙은 내용은 '==형광펜==', 핵심 용어는 '**굵게**', "
         "시험 포인트는 '> **시험 포인트** ...' 인용 블록으로 표시. 슬라이드에 없지만 말로만 한 설명도 빠뜨리지 말고, "
-        "녹취에서 인식이 틀린 게 분명한 용어는 슬라이드 용어로 바로잡으세요. 장 끝에 근거 슬라이드 범위를 '<p class=\"src\">p.3–7</p>'로 남기세요."
+        "녹취에서 인식이 틀린 게 분명한 용어는 슬라이드 용어로 바로잡으세요. 교수님은 한국어 문장 사이에 영어 용어를 섞어 말하므로, "
+        "녹취에 한글 발음으로 적힌 영어 용어(예: '슬라이딩 윈도우', '고 백 엔')는 슬라이드의 영어 표기(Sliding Window, Go-Back-N)로 복원하세요. "
+        "장 끝에 근거 슬라이드 범위를 '<p class=\"src\">p.3–7</p>'로 남기세요."
     ),
 )
 
@@ -76,7 +80,8 @@ def _worker():
 
             # 중간에 끊긴 .part가 있으면 그 지점부터 이어서 함. 실패해도 .part는 남겨 다음에 이어감.
             out = tr.transcribe_to_file(job["file"], job["engine"], job["language"],
-                                        job["gpu"], on_progress, force=job["force"])
+                                        job["gpu"], on_progress, force=job["force"],
+                                        hints=job.get("hints"))
             job.update(status="done", progress=1.0, output=str(out), finished=time.time())
         except Exception as e:  # noqa: BLE001
             job.update(status="error", error=f"{type(e).__name__}: {e} (다시 시작하면 끊긴 지점부터 이어서 해요)",
@@ -204,10 +209,12 @@ def find_recordings(folder: str = "", limit: int = 15) -> str:
 
 @mcp.tool()
 def start_transcription(file_path: str, engine: str = "qwen", language: str | None = None,
-                        gpu: bool | None = None, force: bool = False) -> str:
+                        gpu: bool | None = None, force: bool = False, hints: str | None = None) -> str:
     """녹음 파일을 텍스트로 변환하는 작업을 시작하고 job_id를 돌려줍니다.
     engine: 'qwen'(기본, Qwen3-ASR 1.7B, 다국어·방언, 약 30초 단위 타임스탬프)
-            | 'ko'(한국어 특화, BatiSay) | 'cohere'(GPU 권장)
+            | 'qwen-fast'(Qwen3-ASR 0.6B, qwen보다 빠름) | 'ko'(한국어 특화, BatiSay) | 'cohere'(GPU 권장)
+    hints: 강의 자료의 전문 용어를 쉼표로 (예: 'TCP, Sliding Window, Go-Back-N'). 영어 용어를 섞어 말하는 강의에서
+           용어가 한글 발음으로 적히는 것을 줄여 줍니다. ko·qwen·qwen-fast 엔진에 적용.
     gpu: 비우면 지원 GPU 자동 사용, false면 CPU 강제. Intel GPU(OpenVINO)는 ko와 qwen을 지원하며, 해당 OpenVINO 모델이 필요합니다.
     language: 'ko', 'en' 등. 생략하면 Qwen Intel GPU는 자동 감지하고 그 외 경로는 한국어를 사용합니다. 이미 변환한 파일은 force=false면 저장된 결과를 바로 씁니다."""
     path = _clean_path(file_path)
@@ -218,7 +225,7 @@ def start_transcription(file_path: str, engine: str = "qwen", language: str | No
 
     jid = uuid.uuid4().hex[:8]
     job = dict(id=jid, file=str(path), engine=engine, language=language,
-               gpu=gpu, force=force, status="queued", progress=0.0)
+               gpu=gpu, force=force, hints=hints or None, status="queued", progress=0.0)
     jobs[jid] = job
 
     out = tr.output_path(path, engine)
@@ -272,11 +279,13 @@ def _remember_dir(d: Path):
 
 @mcp.tool()
 def prepare_lecture_note(note_path: str, engine: str = "qwen", language: str | None = None,
-                         gpu: bool | None = None, force: bool = False) -> str:
+                         gpu: bool | None = None, force: bool = False, use_slide_terms: bool = True,
+                         hints: str | None = None) -> str:
     """강의 노트를 책으로 만들기 위한 준비를 한 번에 합니다.
     .sdocx(삼성노트)면 압축을 풀어 녹음과 PDF를 꺼내고, 녹음 변환 작업을 바로 시작합니다.
     .pdf면 같은 폴더에서 이름이 비슷한 녹음을 찾아 변환을 시작합니다.
-    기본 엔진은 qwen입니다. Qwen Intel GPU는 언어를 생략하면 자동 감지합니다.
+    기본 엔진은 qwen입니다(빠르게 하려면 qwen-fast). Qwen Intel GPU는 언어를 생략하면 자동 감지합니다.
+    use_slide_terms=true면 슬라이드의 영어 전문 용어를 뽑아 인식 힌트로 넣습니다. hints로 용어를 더할 수 있습니다.
     돌려준 job_id들로 get_transcription, PDF 경로로 read_pdf_text를 쓰세요."""
     path = _clean_path(note_path)
     if not path.is_file():
@@ -310,10 +319,18 @@ def prepare_lecture_note(note_path: str, engine: str = "qwen", language: str | N
     if not pdfs:
         lines.append("PDF: 없음 — 녹취만으로 정리하거나 사용자에게 PDF 위치를 물어보세요.")
 
+    terms = lt.slide_terms(pdfs) if (use_slide_terms and pdfs) else ""
+    all_hints = ", ".join(filter(None, [hints, terms])) or None
+    if terms:
+        terms_file = tr.work_dir(path, create=True) / "용어힌트.txt"
+        terms_file.write_text(terms.replace(", ", "\n") + "\n", encoding="utf-8")
+        lines.append(f"용어 힌트 {terms.count(', ') + 1}개를 슬라이드에서 뽑아 인식에 사용: {terms_file}")
+
     if not audios:
         lines.append("녹음: 없음 — 노트에 녹음이 안 들어있어요. 사용자에게 녹음 파일 위치를 물어보세요.")
     for a in audios:
-        res = start_transcription(str(a), engine=engine, language=language, gpu=gpu, force=force)
+        res = start_transcription(str(a), engine=engine, language=language, gpu=gpu, force=force,
+                                  hints=all_hints)
         jid = re.search(r"job_id: (\w+)", res)
         dur = _duration(a)
         lines.append(f"녹음: {a}  (길이 {tr.fmt(dur) if dur else '?'})  → "
