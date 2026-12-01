@@ -359,3 +359,16 @@ def test_start_transcription_accepts_qwen_fast_and_hints(tmp_path, monkeypatch):
     res = mcp_server.start_transcription(str(audio), engine="qwen-fast", hints="ARQ, HDLC")
     job = mcp_server.jobs[queued[0]]
     assert "status: queued" in res and job["engine"] == "qwen-fast" and job["hints"] == "ARQ, HDLC"
+
+
+def test_bench_reports_device_from_first_run(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_transcribe(path, engine, lang=None, gpu=None, **kw):
+        if not calls:
+            tr.log("모델 로드 중: qwen3-asr-1.7b-ov-int8 (Intel OpenVINO GPU)")
+        calls.append(engine)
+        return iter([(0.0, "문장")])
+    monkeypatch.setattr(tr, "transcribe", fake_transcribe)
+    r = bench.run_config(bench.parse_config("qwen"), tmp_path / "a.wav", None, 2)
+    assert r["devices"] == ["Intel OpenVINO GPU"] and len(r["times"]) == 2

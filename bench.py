@@ -77,19 +77,20 @@ class LogCapture:
 
 
 def run_config(cfg, wav_path, hints, repeat):
-    times, rows, capture = [], [], None
+    times, rows, capture, devices = [], [], None, set()
     for _ in range(max(1, repeat)):
         with LogCapture() as capture:
             start = time.perf_counter()
             rows = list(tr.transcribe(str(wav_path), cfg["engine"], cfg["lang"], None,
                                       hints=hints if cfg["hints"] else None))
             times.append(time.perf_counter() - start)
+        devices.update(capture.devices())   # 모델 로드 메시지는 첫 실행에만 나옴
     markers = sum(1 for _, t in rows if t in (tr.LOOP_MARKER, tr.QWEN_EMPTY_MARKER))
     return {
         "times": times, "rows": rows, "markers": markers,
         "retries": capture.count("재시도"),
         "cpu_fallback": capture.count("CPU로"),
-        "devices": capture.devices(),
+        "devices": sorted(devices),
     }
 
 
